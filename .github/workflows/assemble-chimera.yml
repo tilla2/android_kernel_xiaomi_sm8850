@@ -190,5 +190,8 @@ jobs:
           fi
           git commit -m "Chimera assembly: delta $(git rev-parse --short HEAD) + ACK ${{ steps.pin.outputs.sha }} (${{ steps.pin.outputs.ref }})"
           git push --force \
-            "https://x-access-token:${{ secrets.REPO_PAT }}@github.com/${{ github.repository }}.git" \
+            # REPO_PAT (optional, fine-grained PAT with Contents RW on THIS repo)
+          # falls back to the workflow token, which has contents:write per the
+          # workflow-level permissions block - enough to force-push a branch here.
+          "https://x-access-token:${{ secrets.REPO_PAT || github.token }}@github.com/${{ github.repository }}.git" \
             HEAD:refs/heads/${ASSEMBLED_BRANCH}
