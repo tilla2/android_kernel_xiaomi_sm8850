@@ -49,7 +49,7 @@ jobs:
           set -euo pipefail
           # Delta wins where it has files; ACK fills the gaps (fs/, block/, ...).
           #
-          # KCONFIG RULE (impl3 - why the filter below exists):
+          # KCONFIG RULE (impl4 - why the filter below exists):
           # The delta is a keystone EXT-WORKSPACE. Its Kconfig* files come in
           # three flavours, and only one of them may be overlaid onto ACK:
           #
@@ -71,14 +71,15 @@ jobs:
           #      actual sm8850 device work (soc/qcom 54K, thermal/qcom 12K,
           #      interconnect/qcom, clk/qcom, net/qrtr) - these MUST land.
           #
-          # ACK's own root Kconfig already sources "Kconfig.ext" (an
-          # intentionally empty placeholder consumed via KCONFIG_EXT_PREFIX),
-          # so flavour 1 is serviced by ACK itself; we only overlay flavour 3
-          # and strip dangling "$(KCONFIG_EXT_PREFIX)" source lines from it.
-          # Validated against ACK 8a69376d + delta fff6da98: gki_defconfig
-          # resolves 716/730 lines with CONFIG_ARCH_QCOM=y (the 14 drops are
-          # rustc/clang-conditional opts and keystone-gated GUNYAH/RPMSG_CHAR,
-          # identical on the proven reference tree).
+          # impl4 fix for arch/arm64/Kconfig.platforms: the delta's version is
+          # a bare keystone chip menu (ARCH_CANOE/SUN/GLYMUR/... - every symbol
+          # `depends on ARCH_QCOM`, none defines it). Overlaying it clobbers
+          # ACK's file, which is the ONLY definer of ARCH_QCOM -> the symbol
+          # vanishes and gki_defconfig's CONFIG_ARCH_QCOM=y is silently
+          # dropped (impl3 gate failure, run 47552709195). It is now
+          # hard-excluded from the rsync via SKIP_LIST (impl3 bug: a bare
+          # `continue` kept the file out of BOTH lists, so rsync copied it
+          # anyway) and its chip blocks are MERGED into ACK's file below.
           DIRS="arch drivers include init kernel lib mm net sound certs"
           SKIP_LIST="$(mktemp)"
           COPY_LIST="$(mktemp)"
@@ -87,7 +88,8 @@ jobs:
             while IFS= read -r f; do
               rel="${f#./}"
               case "${rel}" in
-                arch/arm64/Kconfig.platforms) continue ;;  # keystone EXT-aggregate, hard-excluded
+                # impl4: excluded AND shielded from rsync (must be in SKIP_LIST)
+                arch/arm64/Kconfig.platforms) echo "${rel}" >> "${SKIP_LIST}"; continue ;;
               esac
               if [ -f "ack/${rel}" ]; then
                 if grep -q 'KCONFIG_EXT_PREFIX' "${f}"; then
@@ -115,6 +117,27 @@ jobs:
             rsync -a "${EXCL[@]}" "${{ github.workspace }}/${d}/" "ack/${d}/"
           done
 
+          # impl4: re-unite the keystone chip menu with ACK's Kconfig.platforms.
+          # Append only the delta chip blocks whose symbols ACK does not
+          # already define; menu/endmenu wrappers and the keystone preamble
+          # are dropped so the merged file stays balanced.
+          PLAT="ack/arch/arm64/Kconfig.platforms"
+          if [ -f "${PLAT}" ] && [ -f "arch/arm64/Kconfig.platforms" ]; then
+            ack_syms="$(grep -E '^[[:space:]]*(menu)?config[[:space:]]+[A-Za-z0-9_]+' "${PLAT}" | awk '{print $2}' | sort -u | tr '\n' ' ')"
+            awk -v acksyms="${ack_syms}" '
+              BEGIN { split(acksyms, arr, " "); for (i in arr) have[arr[i]] = 1; incon = 0 }
+              /^endmenu/ { next }
+              /^menu[[:space:]]/ { next }
+              /^[[:space:]]*(menu)?config[[:space:]]+/ {
+                sym = $2
+                if (sym in have) { incon = 0; next }
+                incon = 1
+              }
+              incon { print }
+            ' "arch/arm64/Kconfig.platforms" >> "${PLAT}"
+            echo "impl4: chip menu merged into Kconfig.platforms ($(grep -cE '^[[:space:]]*(menu)?config[[:space:]]+' "${PLAT}") symbols total)"
+          fi
+
           # Flavour 3 files may still reference keystone ext paths; strip the
           # unresolved prefix so `source "net/qrtr/Kconfig"`-style lines point
           # at the real (overlaid) in-tree locations.
@@ -135,6 +158,9 @@ jobs:
           [[ -f arch/arm64/configs/gki_defconfig ]] || { echo "GATE FAIL: gki_defconfig missing"; exit 1; }
           grep -q '^CONFIG_ARCH_QCOM=y' arch/arm64/configs/gki_defconfig \
             || { echo "GATE FAIL: CONFIG_ARCH_QCOM=y absent from gki_defconfig at the pinned ACK SHA"; exit 1; }
+          # impl4: the definition must survive the overlay too (impl3 lost it here)
+          grep -Eq '^[[:space:]]*(menu)?config[[:space:]]+ARCH_QCOM([[:space:]]|$)' arch/arm64/Kconfig.platforms \
+            || { echo "GATE FAIL: ARCH_QCOM undefined - Kconfig.platforms clobbered/merge broken"; exit 1; }
           make -s ARCH=arm64 gki_defconfig O=out
           GATE_FAIL=0
           for opt in CONFIG_ARCH_QCOM=y CONFIG_MULTIUSER=y CONFIG_NET=y CONFIG_MODULES=y; do
@@ -145,6 +171,7 @@ jobs:
             grep -n 'ARCH_QCOM' out/.config || echo "(symbol absent)"
             echo "--- init/Kconfig: $(stat -c%s init/Kconfig) bytes (ACK ~69443, keystone stub ~908)"
             echo "--- net/Kconfig:  $(stat -c%s net/Kconfig) bytes (ACK ~16141, keystone stub ~2142)"
+            echo "--- Kconfig.platforms: $(stat -c%s arch/arm64/Kconfig.platforms) bytes (ACK ~9591, keystone stub ~9187, merged ~18779)"
             echo "--- surviving gki_defconfig head:"
             head -5 arch/arm64/configs/gki_defconfig
             exit 1
