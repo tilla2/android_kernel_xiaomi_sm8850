@@ -1,0 +1,85 @@
+name: Chimera Assembly (ACK + sm8850 delta)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [lineage-24.0]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: chimera-assembly
+  cancel-in-progress: false
+
+env:
+  ASSEMBLED_BRANCH: chimera-assembled
+  ACK_REMOTE: https://android.googlesource.com/kernel/common
+
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout delta tree
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Read ACK pin (android/ACK_SHA)
+        id: pin
+        run: |
+          set -euo pipefail
+          echo "sha=$(head -n1 android/ACK_SHA)" >> "$GITHUB_OUTPUT"
+          echo "ref=$(tail -n1 android/ACK_SHA)" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch ACK common at pinned SHA
+        run: |
+          set -euo pipefail
+          mkdir ack && cd ack
+          git init -q
+          git remote add origin "$ACK_REMOTE"
+          # googlesource allows fetch-by-sha; fall back to the KMI branch head
+          git fetch -q --depth=1 origin "${{ steps.pin.outputs.sha }}" \
+            || git fetch -q --depth=1 origin android16-6.12
+          git checkout -q FETCH_HEAD
+          git log -1 --format='ACK base: %H %s'
+
+      - name: Overlay delta sources onto ACK
+        run: |
+          set -euo pipefail
+          # Delta wins where it has files; ACK fills the gaps (fs/, block/, ...).
+          # ACK keeps its own root Makefile/Kbuild/Kconfig/BUILD.bazel and scripts/:
+          # the delta's root Makefile is the 6.11 keystone fossil. If a build ever
+          # misses a QCOM kbuild hook, add 'scripts' to this list.
+          for d in arch drivers include init kernel lib mm net sound certs; do
+            rsync -a "${GITHUB_WORKSPACE}/${d}/" "ack/${d}/"
+          done
+          install -m 644 Kconfig.msm Kconfig.qtvm ack/
+
+      - name: Assembly gates
+        run: |
+          set -euo pipefail
+          cd ack
+          KV=$(make -s kernelversion)
+          echo "kernelversion: ${KV}"
+          [[ "${KV}" =~ ^6\.12\. ]] || { echo "GATE FAIL: expected 6.12.x, got ${KV}"; exit 1; }
+          [[ -f fs/exec.c ]] || { echo "GATE FAIL: fs/exec.c missing - ACK side not overlaid?"; exit 1; }
+          [[ -f arch/arm64/configs/gki_defconfig ]] || { echo "GATE FAIL: gki_defconfig missing"; exit 1; }
+          make -s ARCH=arm64 gki_defconfig O=out
+          grep -q '^CONFIG_ARCH_QCOM=y' out/.config \
+            || { echo "GATE FAIL: CONFIG_ARCH_QCOM not set - delta Kconfig wiring broken"; exit 1; }
+
+      - name: Commit and push assembled tree
+        run: |
+          set -euo pipefail
+          cd ack
+          git config user.name  "tilla2"
+          git config user.email "tilla2@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes - assembled tree already up to date"; exit 0
+          fi
+          git commit -m "Chimera assembly: delta ${GITHUB_SHA::7} + ACK ${{ steps.pin.outputs.sha }} (${{ steps.pin.outputs.ref }})"
+          git push --force \
+            "https://x-access-token:${{ secrets.REPO_PAT }}@github.com/${{ github.repository }}.git" \
+            HEAD:refs/heads/${ASSEMBLED_BRANCH}
