@@ -20,9 +20,12 @@ jobs:
   assemble:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout delta tree
+      - name: Checkout delta tree (lineage-24.0)
         uses: actions/checkout@v4
         with:
+          # always assemble from lineage-24.0 - it tracks lolipuru's upstream,
+          # regardless of which branch/workflow_dispatch triggered the run
+          ref: lineage-24.0
           persist-credentials: false
 
       - name: Read ACK pin (android/ACK_SHA)
@@ -31,6 +34,8 @@ jobs:
           set -euo pipefail
           echo "sha=$(head -n1 android/ACK_SHA)" >> "$GITHUB_OUTPUT"
           echo "ref=$(tail -n1 android/ACK_SHA)" >> "$GITHUB_OUTPUT"
+          # delta sha for the commit message (HEAD is the ACK commit by push time)
+          echo "delta_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Fetch ACK common at pinned SHA
         run: |
@@ -188,10 +193,15 @@ jobs:
           if git diff --cached --quiet; then
             echo "No changes - assembled tree already up to date"; exit 0
           fi
-          git commit -m "Chimera assembly: delta $(git rev-parse --short HEAD) + ACK ${{ steps.pin.outputs.sha }} (${{ steps.pin.outputs.ref }})"
+          git commit -m "Chimera assembly: delta ${{ steps.pin.outputs.delta_sha }} + ACK ${{ steps.pin.outputs.sha }} (${{ steps.pin.outputs.ref }})"
+          # NOTE: no comments between the continuation lines below - a '#' on a
+          # continuation line starts a comment that truncates the whole command
+          # (that is what broke the push in run 47555461208).
+          # Auth: SYNC_PAT always (fine-grained PAT, Contents RW on this repo).
+          if [ -z "${{ secrets.SYNC_PAT }}" ]; then
+            echo "::error::SYNC_PAT secret is not set on this repo - cannot push. Add it under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
           git push --force \
-            # REPO_PAT (optional, fine-grained PAT with Contents RW on THIS repo)
-          # falls back to the workflow token, which has contents:write per the
-          # workflow-level permissions block - enough to force-push a branch here.
-          "https://x-access-token:${{ secrets.REPO_PAT || github.token }}@github.com/${{ github.repository }}.git" \
+            "https://x-access-token:${{ secrets.SYNC_PAT }}@github.com/${{ github.repository }}.git" \
             HEAD:refs/heads/${ASSEMBLED_BRANCH}
