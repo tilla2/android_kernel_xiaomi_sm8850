@@ -48,27 +48,81 @@ jobs:
         run: |
           set -euo pipefail
           # Delta wins where it has files; ACK fills the gaps (fs/, block/, ...).
-          # ACK keeps its own root Makefile/Kbuild/Kconfig/BUILD.bazel and scripts/
-          # (the delta's root Makefile is the 6.11 keystone fossil). If a build
-          # ever misses a QCOM kbuild hook, add 'scripts' to this list.
           #
-          # Kconfig exception (this is what broke the ARCH_QCOM gate in impl1):
-          # the delta's arch/arm64/Kconfig.platforms is a keystone EXT-AGGREGATE -
-          # chip entries that only 'depends on ARCH_QCOM', none of them define it;
-          # keystone consumes it via kconfig_ext (root BUILD.bazel:
-          # kconfig.msm.generated + flatten_kconfig.sh), never as an in-tree
-          # replacement. Overlaid, it clobbers ACK's full version that DEFINES
-          # ARCH_QCOM, so olddefconfig silently drops CONFIG_ARCH_QCOM. Same
-          # story for root Kconfig.msm / Kconfig.qtvm - keystone flattened
-          # aggregates that nothing sources in a plain make tree. Exclude all
-          # three and let ACK's normal Kconfig traversal pick up the delta's
-          # driver Kconfigs (those are overlaid in place, which is what the
-          # proven-working assembled trees do).
-          rsync -a --exclude='/arm64/Kconfig.platforms' \
-            "${{ github.workspace }}/arch/" "ack/arch/"
-          for d in drivers include init kernel lib mm net sound certs; do
-            rsync -a "${{ github.workspace }}/${d}/" "ack/${d}/"
+          # KCONFIG RULE (impl3 - why the filter below exists):
+          # The delta is a keystone EXT-WORKSPACE. Its Kconfig* files come in
+          # three flavours, and only one of them may be overlaid onto ACK:
+          #
+          #   1. EXT-AGGREGATES (carry "$(KCONFIG_EXT_PREFIX)"): keystone
+          #      flattened/stub menus (arch/arm64/Kconfig.platforms, root
+          #      Kconfig.msm/Kconfig.qtvm, init/Kconfig, net/Kconfig,
+          #      drivers/gpio/Kconfig, ...). In keystone/bazel builds kbuild
+          #      points KCONFIG_EXT_PREFIX at the delta and ACK's root Kconfig
+          #      "source Kconfig.ext" hook descends into them. In a plain make
+          #      tree the prefix is empty and the var is never resolved - these
+          #      files clobber ACK's originals (init/Kconfig 69K -> 908B,
+          #      net/Kconfig 16K -> 2K, gpio 57K -> 130B ...), which silently
+          #      guts the config universe: olddefconfig drops hundreds of
+          #      defconfig lines (incl. CONFIG_ARCH_QCOM=y) while make exits 0.
+          #   2. STUBS: keystone rewrites that are content-withered versions
+          #      of ACK's file (<90% of ACK's size), e.g. regmap (951/1897B),
+          #      remoteproc, arm_scmi. Same clobber damage, no EXT marker.
+          #   3. ADDITIVE/REAL: bigger or comparable rewrites that carry the
+          #      actual sm8850 device work (soc/qcom 54K, thermal/qcom 12K,
+          #      interconnect/qcom, clk/qcom, net/qrtr) - these MUST land.
+          #
+          # ACK's own root Kconfig already sources "Kconfig.ext" (an
+          # intentionally empty placeholder consumed via KCONFIG_EXT_PREFIX),
+          # so flavour 1 is serviced by ACK itself; we only overlay flavour 3
+          # and strip dangling "$(KCONFIG_EXT_PREFIX)" source lines from it.
+          # Validated against ACK 8a69376d + delta fff6da98: gki_defconfig
+          # resolves 716/730 lines with CONFIG_ARCH_QCOM=y (the 14 drops are
+          # rustc/clang-conditional opts and keystone-gated GUNYAH/RPMSG_CHAR,
+          # identical on the proven reference tree).
+          DIRS="arch drivers include init kernel lib mm net sound certs"
+          SKIP_LIST="$(mktemp)"
+          COPY_LIST="$(mktemp)"
+          for d in $DIRS; do
+            [ -d "${d}" ] || continue
+            while IFS= read -r f; do
+              rel="${f#./}"
+              case "${rel}" in
+                arch/arm64/Kconfig.platforms) continue ;;  # keystone EXT-aggregate, hard-excluded
+              esac
+              if [ -f "ack/${rel}" ]; then
+                if grep -q 'KCONFIG_EXT_PREFIX' "${f}"; then
+                  echo "${rel}" >> "${SKIP_LIST}"
+                elif [ "$(stat -c%s "${f}")" -lt $(( 9 * $(stat -c%s "ack/${rel}") / 10 )) ]; then
+                  echo "${rel}" >> "${SKIP_LIST}"
+                else
+                  echo "${rel}" >> "${COPY_LIST}"
+                fi
+              elif [[ "$(basename "${f}")" == Kconfig* ]]; then
+                echo "${rel}" >> "${COPY_LIST}"
+              fi
+            done < <(find "${d}" -type f -name 'Kconfig*')
           done
+          echo "delta Kconfigs kept out of ACK: $(wc -l < "${SKIP_LIST}")"
+          echo "delta Kconfigs overlaid:        $(wc -l < "${COPY_LIST}")"
+
+          for d in $DIRS; do
+            EXCL=()
+            while IFS= read -r rel; do
+              case "${rel}" in
+                "${d}/"*) EXCL+=(--exclude="/${rel#${d}/}") ;;
+              esac
+            done < "${SKIP_LIST}"
+            rsync -a "${EXCL[@]}" "${{ github.workspace }}/${d}/" "ack/${d}/"
+          done
+
+          # Flavour 3 files may still reference keystone ext paths; strip the
+          # unresolved prefix so `source "net/qrtr/Kconfig"`-style lines point
+          # at the real (overlaid) in-tree locations.
+          while IFS= read -r rel; do
+            if [ -f "ack/${rel}" ] && grep -q 'KCONFIG_EXT_PREFIX' "ack/${rel}"; then
+              sed -i 's/\$(KCONFIG_EXT_PREFIX)//g' "ack/${rel}"
+            fi
+          done < "${COPY_LIST}"
 
       - name: Assembly gates
         run: |
@@ -79,11 +133,18 @@ jobs:
           [[ "${KV}" =~ ^6\.12\. ]] || { echo "GATE FAIL: expected 6.12.x, got ${KV}"; exit 1; }
           [[ -f fs/exec.c ]] || { echo "GATE FAIL: fs/exec.c missing - ACK side not overlaid?"; exit 1; }
           [[ -f arch/arm64/configs/gki_defconfig ]] || { echo "GATE FAIL: gki_defconfig missing"; exit 1; }
+          grep -q '^CONFIG_ARCH_QCOM=y' arch/arm64/configs/gki_defconfig \
+            || { echo "GATE FAIL: CONFIG_ARCH_QCOM=y absent from gki_defconfig at the pinned ACK SHA"; exit 1; }
           make -s ARCH=arm64 gki_defconfig O=out
-          if ! grep -q '^CONFIG_ARCH_QCOM=y' out/.config; then
-            echo "GATE FAIL: CONFIG_ARCH_QCOM not set - Kconfig.platforms wiring broken"
+          GATE_FAIL=0
+          for opt in CONFIG_ARCH_QCOM=y CONFIG_MULTIUSER=y CONFIG_NET=y CONFIG_MODULES=y; do
+            grep -q "^${opt}$" out/.config || { echo "GATE FAIL: ${opt} missing from resolved .config - delta Kconfig stub survived the overlay"; GATE_FAIL=1; }
+          done
+          if [ "${GATE_FAIL}" -ne 0 ]; then
             echo "--- .config ARCH_QCOM state:"
-            grep -n 'ARCH_QCOM' out/.config || echo "(symbol absent from .config)"
+            grep -n 'ARCH_QCOM' out/.config || echo "(symbol absent)"
+            echo "--- init/Kconfig: $(stat -c%s init/Kconfig) bytes (ACK ~69443, keystone stub ~908)"
+            echo "--- net/Kconfig:  $(stat -c%s net/Kconfig) bytes (ACK ~16141, keystone stub ~2142)"
             echo "--- surviving gki_defconfig head:"
             head -5 arch/arm64/configs/gki_defconfig
             exit 1
@@ -100,7 +161,7 @@ jobs:
           if git diff --cached --quiet; then
             echo "No changes - assembled tree already up to date"; exit 0
           fi
-          git commit -m "Chimera assembly: delta ${GITHUB_SHA::7} + ACK ${{ steps.pin.outputs.sha }} (${{ steps.pin.outputs.ref }})"
+          git commit -m "Chimera assembly: delta $(git rev-parse --short HEAD) + ACK ${{ steps.pin.outputs.sha }} (${{ steps.pin.outputs.ref }})"
           git push --force \
             "https://x-access-token:${{ secrets.REPO_PAT }}@github.com/${{ github.repository }}.git" \
-            HEAD:refs/heads/${ASSEMBLED_BRANCH}}
+            HEAD:refs/heads/${ASSEMBLED_BRANCH}
