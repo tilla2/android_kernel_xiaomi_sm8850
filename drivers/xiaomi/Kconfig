@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+source "drivers/xiaomi/swinfo/Kconfig"
+source "drivers/xiaomi/boottime/Kconfig"
+source "drivers/xiaomi/bootmonitor/Kconfig"
+source "drivers/xiaomi/mtdoops/Kconfig"
+
+config MI_T1_CHIP
+	tristate "Xiaomi T1 Surge chip GPIO control"
+	default n
+	help
+	  Driver for Xiaomi T1 Surge chip GPIO control.
